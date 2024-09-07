@@ -213,4 +213,7 @@ config IOSB
 config XLNX_VERSAL_TRNG
     bool
 
+config PIM
+    bool
+
 source macio/Kconfig
