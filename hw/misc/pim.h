@@ -13,4 +13,6 @@ DeviceState* pim_create(void);
 
 MemoryRegion* pim_get_root_region(Pim* pim);
 
+size_t pim_get_size(void);
+
 #endif
