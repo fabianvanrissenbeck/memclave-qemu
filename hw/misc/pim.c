@@ -2,6 +2,7 @@
 #include "common/include/vci-msg.h"
 
 #include <sys/un.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 
 #include "qemu/error-report.h"
@@ -140,8 +141,15 @@ static void pim_rank_realize(DeviceState* dev, Error** errp) {
         return;
     }
 
+    void* rank_ptr = mmap(NULL, 0x200000000, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+
+    if (rank_ptr == NULL) {
+        error_setg(errp, "cannot mmap /dev/dax0.0: %s", strerror(errno));
+        return;
+    }
+
     Error* err = NULL;
-    memory_region_init_ram_from_fd(&rank->rank, OBJECT(dev), TYPE_PIM_RANK, 0x20000, RAM_SHARED, fd, 0, &err);
+    memory_region_init_ram_ptr(&rank->rank, OBJECT(dev), TYPE_PIM_RANK, 0x200000000, rank_ptr);
 
     if (err) {
         close(fd);
