@@ -35,7 +35,14 @@ static void pim_rank_instance_init(Object* obj) {
     PimRank* rank = (PimRank*) obj;
 
     // should be moved to realize
+#if 1
+    int fd = open("/dev/dax0.0", O_RDWR, 0);
+    assert(fd >= 0);
+
+    memory_region_init_ram_from_fd(&rank->rank, obj, TYPE_PIM_RANK, 0x20000, RAM_SHARED, fd, 0, NULL);
+#else
     memory_region_init_ram(&rank->rank, obj, TYPE_PIM_RANK, 0x200000000, NULL);
+#endif
     memory_region_init(&rank->virt_rank, obj, TYPE_PIM_RANK, 0x200000000);
     memory_region_init_io(&rank->virt_ci, obj, &ops, rank, TYPE_PIM_RANK, 0x20000);
     memory_region_add_subregion(&rank->virt_rank, 0x20000, &rank->virt_ci);
