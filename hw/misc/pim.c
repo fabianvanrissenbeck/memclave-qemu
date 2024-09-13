@@ -110,6 +110,11 @@ static void pim_rank_instance_init(Object* obj) {
             .max_access_size = 8,
             .min_access_size = 8,
             .unaligned = false
+        },
+        .impl = {
+            .max_access_size = 8,
+            .min_access_size = 8,
+            .unaligned = false
         }
     };
 
