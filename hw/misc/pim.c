@@ -129,6 +129,21 @@ static void pim_rank_realize(DeviceState* dev, Error** errp) {
         return;
     }
 
+    struct sockaddr_un addr = {
+        .sun_family = AF_UNIX,
+        .sun_path = VCI_SOCKET_NAME ".client"
+    };
+
+    if (unlink(addr.sun_path) < 0 && errno != ENOENT) {
+        error_setg(errp, "cannot cleanup old socket: %s", strerror(errno));
+        return;
+    }
+
+    if (bind(rank->vci_sock, (void*) &addr, sizeof(addr)) < 0) {
+        error_setg(errp, "cannot bind to address: %s", strerror(errno));
+        return;
+    }
+
     if (fcntl(rank->vci_sock, F_SETFL, O_NONBLOCK) < 0) {
         error_setg(errp, "cannot mark socket as nonblocking: %s", strerror(errno));
         return;
