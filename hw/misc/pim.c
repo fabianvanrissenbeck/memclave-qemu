@@ -1,6 +1,9 @@
 #include "pim.h"
 #include "common/include/vci-msg.h"
 
+#include <stdio.h>
+#include <unistd.h>
+
 #include <sys/un.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
@@ -10,40 +13,80 @@
 #define TYPE_PIM "pim"
 #define TYPE_PIM_RANK "pim-rank"
 
-struct Pim {
-    DeviceState parent;
-    MemoryRegion root;
-};
-
 typedef struct PimRank PimRank;
 typedef struct PimRankClass PimRankClass;
 
 struct PimRank {
     DeviceState parent;
+    unsigned rank_nr;
+
     int vci_sock;
     uint64_t vci_buf;
+
     MemoryRegion rank;
     MemoryRegion virt_rank;
     MemoryRegion virt_ci;
     MemoryRegion alias[512]; // there should be 1024 chunks, so 512 seperate aliases
 };
 
+struct Pim {
+    DeviceState parent;
+    MemoryRegion root;
+    PimRank* ranks[40];
+};
+
 struct PimRankClass {
     DeviceClass parent;
 };
 
-static void send_vci_message(PimRank* rank, vci_msg msg) {
+static int init_unix_socket(int for_rank) {
+    struct sockaddr_un addr = {
+        .sun_family = AF_UNIX
+    };
+
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s.%d", VCI_SOCKET_NAME, for_rank);
+
+    int res = socket(AF_UNIX, SOCK_DGRAM, 0);
+
+    if (res < 0) {
+        error_report("cannot open unix socket: %s\n", strerror(errno));
+        goto error;
+    }
+
+    if (unlink(addr.sun_path) < 0 && errno != ENOENT) {
+        error_report("cannot clear address name: %s\n", strerror(errno));
+        goto error;
+    }
+
+    if (bind(res, (void*) &addr, sizeof(addr)) < 0) {
+        error_report("cannot bind socket to address: %s\n", strerror(errno));
+        goto error;
+    }
+
+    if (fcntl(res, F_SETFL, O_NONBLOCK) < 0) {
+        error_report("cannot mark socket as nonblocking: %s", strerror(errno));
+        goto error;
+    }
+
+    return res;
+
+error:
+    if (res >= 0) { close(res); }
+    return -1;
+}
+
+static void send_vci_message(int sock, vci_msg msg) {
     struct sockaddr_un addr = {
         .sun_family = AF_UNIX,
         .sun_path = VCI_SOCKET_NAME
     };
 
-    if (sendto(rank->vci_sock, &msg, sizeof(msg), 0, (void*) &addr, sizeof(addr)) != sizeof(msg)) {
+    if (sendto(sock, &msg, sizeof(msg), 0, (void*) &addr, sizeof(addr)) != sizeof(msg)) {
         error_report("cannot transmit vci message: %s\n", strerror(errno));
     }
 }
 
-static vci_msg recv_vci_message(PimRank* rank, bool* out_blocked) {
+static vci_msg recv_vci_message(int sock, bool* out_blocked) {
     struct sockaddr_un addr = {
         .sun_family = AF_UNIX,
         .sun_path = VCI_SOCKET_NAME
@@ -52,7 +95,7 @@ static vci_msg recv_vci_message(PimRank* rank, bool* out_blocked) {
     vci_msg msg;
     socklen_t addr_sz = sizeof(addr);
 
-    if (recvfrom(rank->vci_sock, &msg, sizeof(msg), 0, (void*) &addr, &addr_sz) != sizeof(msg)) {
+    if (recvfrom(sock, &msg, sizeof(msg), 0, (void*) &addr, &addr_sz) != sizeof(msg)) {
         if (errno == EWOULDBLOCK || errno == EAGAIN) {
             *out_blocked = true;
             return (vci_msg) { 0 };
@@ -65,6 +108,47 @@ static vci_msg recv_vci_message(PimRank* rank, bool* out_blocked) {
     return msg;
 }
 
+/**
+ * @brief scan for all active ranks
+ * @returns a bitmap where bit n implies that rank n is active or UINT64_MAX on failure
+*/
+static uint64_t discover_active_ranks(void) {
+    int sock;
+
+    if ((sock = init_unix_socket(40)) < 0) {
+        return UINT64_MAX;
+    }
+
+    uint64_t res = 0;
+
+    for (int i = 0; i < 40; ++i) {
+        vci_msg msg = { .type = VCI_PRESENT, .rank_nr = i };
+        send_vci_message(sock, msg);
+    }
+
+    uint64_t done = 0;
+
+    while (done != ((1llu << 40) - 1)) {
+        for (int i = 0; i < 40; ++i) {
+            bool blocked;
+            vci_msg msg;
+
+            msg = recv_vci_message(sock, &blocked);
+
+            if (!blocked) {
+                done |= 1llu << msg.rank_nr;
+
+                if (msg.type == VCI_IS_PRESENT) {
+                    res |= 1llu << msg.rank_nr;
+                }
+            }
+        }
+    }
+
+    close(sock);
+    return res;
+}
+
 static uint64_t pim_rank_ci_read(void* rank_ptr, hwaddr addr, unsigned sz) {
     PimRank* rank = rank_ptr;
 
@@ -75,11 +159,10 @@ static uint64_t pim_rank_ci_read(void* rank_ptr, hwaddr addr, unsigned sz) {
     vci_msg msg;
     bool blocked;
 
-    msg = recv_vci_message(rank, &blocked);
+    msg = recv_vci_message(rank->vci_sock, &blocked);
 
     if (!blocked) {
-        _Static_assert(sizeof(rank->vci_buf) == sizeof(msg), "cannot memcpy values of different sizes");
-        memcpy(&rank->vci_buf, &msg, sizeof(msg));
+        rank->vci_buf = vci_msg_to_qword(msg);
     }
 
     return rank->vci_buf;
@@ -92,13 +175,11 @@ static void pim_rank_ci_write(void* rank_ptr, hwaddr addr, uint64_t data, unsign
         return;
     }
 
-    vci_msg msg;
-
-    _Static_assert(sizeof(rank->vci_buf) == sizeof(msg), "cannot memcpy values of different sizes");
-    memcpy(&msg, &data, sizeof(data));
+    vci_msg msg = vci_msg_from_qword(data);
+    msg.rank_nr = rank->rank_nr;
 
     rank->vci_buf = data;
-    send_vci_message(rank, msg);
+    send_vci_message(rank->vci_sock, msg);
 }
 
 static void pim_rank_instance_init(Object* obj) {
@@ -127,43 +208,30 @@ static void pim_rank_instance_init(Object* obj) {
 
 static void pim_rank_realize(DeviceState* dev, Error** errp) {
     PimRank* rank = (PimRank*) dev;
-    rank->vci_sock = socket(AF_UNIX, SOCK_DGRAM, 0);
+    rank->vci_sock = init_unix_socket(rank->rank_nr);
 
     if (rank->vci_sock < 0) {
-        error_setg(errp, "cannot create unix socket: %s", strerror(errno));
+        error_setg(errp, "cannot create unix socket");
         return;
     }
 
-    struct sockaddr_un addr = {
-        .sun_family = AF_UNIX,
-        .sun_path = VCI_SOCKET_NAME ".client"
-    };
+    char dax_path[64];
+    snprintf(dax_path, sizeof(dax_path), "/dev/dax%u.%u", rank->rank_nr, rank->rank_nr);
 
-    if (unlink(addr.sun_path) < 0 && errno != ENOENT) {
-        error_setg(errp, "cannot cleanup old socket: %s", strerror(errno));
-        return;
-    }
-
-    if (bind(rank->vci_sock, (void*) &addr, sizeof(addr)) < 0) {
-        error_setg(errp, "cannot bind to address: %s", strerror(errno));
-        return;
-    }
-
-    if (fcntl(rank->vci_sock, F_SETFL, O_NONBLOCK) < 0) {
-        error_setg(errp, "cannot mark socket as nonblocking: %s", strerror(errno));
-        return;
-    }
-
-    int fd = open("/dev/dax0.0", O_RDWR, 0);
+    int fd = open(dax_path, O_RDWR, 0);
 
     if (fd < 0) {
-        error_setg(errp, "cannot open /dev/dax0.0: %s", strerror(errno));
+        error_setg(errp, "cannot open %s: %s", dax_path, strerror(errno));
+
+        close(rank->vci_sock);
+        rank->vci_sock = -1;
+
         return;
     }
 
     void* rank_ptr = mmap(NULL, 0x200000000, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
 
-    if (rank_ptr == NULL) {
+    if (rank_ptr == MAP_FAILED) {
         error_setg(errp, "cannot mmap /dev/dax0.0: %s", strerror(errno));
         return;
     }
@@ -212,12 +280,24 @@ type_init(pim_rank_register_types);
 
 static void pim_instance_init(Object* obj) {
     Pim* pim = (Pim*) obj;
-    PimRank* rank = (PimRank*) qdev_new(TYPE_PIM_RANK);
 
-    qdev_realize(DEVICE(rank), NULL, NULL);
-
+    memset(pim->ranks, 0, sizeof(pim->ranks));
     memory_region_init(&pim->root, obj, "pim-root-region", pim_get_size());
-    memory_region_add_subregion(&pim->root, 0, &rank->virt_rank);
+
+    // TODO: Error handling
+    uint64_t active = discover_active_ranks();
+
+    for (int i = 0; i < 40; ++i) {
+        if (!(active & (1llu << i))) { continue; }
+
+        PimRank* rank = (PimRank*) qdev_new(TYPE_PIM_RANK);
+        rank->rank_nr = i;
+
+        qdev_realize(DEVICE(rank), NULL, NULL);
+        memory_region_add_subregion(&pim->root, 0x200000000 * i, &rank->virt_rank);
+
+        pim->ranks[i] = rank;
+    }
 }
 
 static void pim_register_types(void) {
