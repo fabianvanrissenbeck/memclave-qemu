@@ -75,7 +75,7 @@ error:
     return -1;
 }
 
-static void send_vci_message(int sock, vci_msg msg) {
+static int send_vci_message(int sock, vci_msg msg) {
     struct sockaddr_un addr = {
         .sun_family = AF_UNIX,
         .sun_path = VCI_SOCKET_NAME
@@ -83,7 +83,10 @@ static void send_vci_message(int sock, vci_msg msg) {
 
     if (sendto(sock, &msg, sizeof(msg), 0, (void*) &addr, sizeof(addr)) != sizeof(msg)) {
         error_report("cannot transmit vci message: %s\n", strerror(errno));
+        return -1;
     }
+
+    return 0;
 }
 
 static vci_msg recv_vci_message(int sock, bool* out_blocked) {
@@ -98,9 +101,10 @@ static vci_msg recv_vci_message(int sock, bool* out_blocked) {
     if (recvfrom(sock, &msg, sizeof(msg), 0, (void*) &addr, &addr_sz) != sizeof(msg)) {
         if (errno == EWOULDBLOCK || errno == EAGAIN) {
             *out_blocked = true;
-            return (vci_msg) { 0 };
+            return (vci_msg) { .type = VCI_SYS_ERR };
         } else {
             error_report("cannot receive vci message: %s\n", strerror(errno));
+            return (vci_msg) { .type = VCI_SYS_ERR };
         }
     }
 
@@ -135,6 +139,11 @@ static uint64_t discover_active_ranks(void) {
 
             msg = recv_vci_message(sock, &blocked);
 
+            if (!blocked && (msg.type == VCI_SYS_ERR || msg.type == VCI_MSG_ERR)) {
+                close(sock);
+                return UINT64_MAX;
+            }
+
             if (!blocked) {
                 done |= 1llu << msg.rank_nr;
 
@@ -161,7 +170,7 @@ static uint64_t pim_rank_ci_read(void* rank_ptr, hwaddr addr, unsigned sz) {
 
     msg = recv_vci_message(rank->vci_sock, &blocked);
 
-    if (!blocked) {
+    if (!blocked && msg.type >= VCI_OK) {
         rank->vci_buf = vci_msg_to_qword(msg);
     }
 
@@ -232,7 +241,7 @@ static void pim_rank_realize(DeviceState* dev, Error** errp) {
     void* rank_ptr = mmap(NULL, 0x200000000, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
 
     if (rank_ptr == MAP_FAILED) {
-        error_setg(errp, "cannot mmap /dev/dax0.0: %s", strerror(errno));
+        error_setg(errp, "cannot mmap %s: %s", dax_path, strerror(errno));
         return;
     }
 
@@ -286,6 +295,7 @@ static void pim_instance_init(Object* obj) {
 
     // TODO: Error handling
     uint64_t active = discover_active_ranks();
+    assert(active != UINT64_MAX);
 
     for (int i = 0; i < 40; ++i) {
         if (!(active & (1llu << i))) { continue; }
