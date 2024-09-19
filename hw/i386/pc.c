@@ -891,7 +891,7 @@ void pc_memory_init(PCMachineState *pcms,
     }
 
     Pim* pim = (Pim*) pim_create();
-    memory_region_add_subregion(system_memory, 0x800000000, pim_get_root_region(pim));
+    memory_region_add_subregion(system_memory, PIM_REGION_START, pim_get_root_region(pim));
 
     if (pcms->sgx_epc.size != 0) {
         e820_add_entry(pcms->sgx_epc.base, pcms->sgx_epc.size, E820_RESERVED);

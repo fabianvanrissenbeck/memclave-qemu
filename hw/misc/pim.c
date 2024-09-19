@@ -32,7 +32,7 @@ struct PimRank {
 struct Pim {
     DeviceState parent;
     MemoryRegion root;
-    PimRank* ranks[40];
+    PimRank* ranks[PIM_RANK_COUNT];
 };
 
 struct PimRankClass {
@@ -125,15 +125,15 @@ static uint64_t discover_active_ranks(void) {
 
     uint64_t res = 0;
 
-    for (int i = 0; i < 40; ++i) {
+    for (int i = 0; i < PIM_RANK_COUNT; ++i) {
         vci_msg msg = { .type = VCI_PRESENT, .rank_nr = i };
         send_vci_message(sock, msg);
     }
 
     uint64_t done = 0;
 
-    while (done != ((1llu << 40) - 1)) {
-        for (int i = 0; i < 40; ++i) {
+    while (done != ((1llu << PIM_RANK_COUNT) - 1)) {
+        for (int i = 0; i < PIM_RANK_COUNT; ++i) {
             bool blocked;
             vci_msg msg;
 
@@ -210,7 +210,7 @@ static void pim_rank_instance_init(Object* obj) {
 
     PimRank* rank = (PimRank*) obj;
 
-    memory_region_init(&rank->virt_rank, obj, TYPE_PIM_RANK, 0x200000000);
+    memory_region_init(&rank->virt_rank, obj, TYPE_PIM_RANK, PIM_RANK_SIZE);
     memory_region_init_io(&rank->virt_ci, obj, &ops, rank, TYPE_PIM_RANK, 0x20000);
     memory_region_add_subregion(&rank->virt_rank, 0x20000, &rank->virt_ci);
 }
@@ -238,7 +238,7 @@ static void pim_rank_realize(DeviceState* dev, Error** errp) {
         return;
     }
 
-    void* rank_ptr = mmap(NULL, 0x200000000, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    void* rank_ptr = mmap(NULL, PIM_RANK_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
 
     if (rank_ptr == MAP_FAILED) {
         error_setg(errp, "cannot mmap %s: %s", dax_path, strerror(errno));
@@ -246,7 +246,7 @@ static void pim_rank_realize(DeviceState* dev, Error** errp) {
     }
 
     Error* err = NULL;
-    memory_region_init_ram_ptr(&rank->rank, OBJECT(dev), TYPE_PIM_RANK, 0x200000000, rank_ptr);
+    memory_region_init_ram_ptr(&rank->rank, OBJECT(dev), TYPE_PIM_RANK, PIM_RANK_SIZE, rank_ptr);
 
     if (err) {
         close(fd);
@@ -297,14 +297,14 @@ static void pim_instance_init(Object* obj) {
     uint64_t active = discover_active_ranks();
     assert(active != UINT64_MAX);
 
-    for (int i = 0; i < 40; ++i) {
+    for (int i = 0; i < PIM_RANK_COUNT; ++i) {
         if (!(active & (1llu << i))) { continue; }
 
         PimRank* rank = (PimRank*) qdev_new(TYPE_PIM_RANK);
         rank->rank_nr = i;
 
         qdev_realize(DEVICE(rank), NULL, NULL);
-        memory_region_add_subregion(&pim->root, 0x200000000 * i, &rank->virt_rank);
+        memory_region_add_subregion(&pim->root, PIM_RANK_SIZE * PIM_RANK_STRIDE * i, &rank->virt_rank);
 
         pim->ranks[i] = rank;
     }
@@ -333,5 +333,5 @@ MemoryRegion* pim_get_root_region(Pim* pim) {
 }
 
 size_t pim_get_size(void) {
-    return 0x200000000 * 40; // 8 GiB * 40 ranks
+    return PIM_REGION_SIZE;
 }
