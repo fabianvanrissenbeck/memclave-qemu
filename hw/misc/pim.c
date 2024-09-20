@@ -10,6 +10,10 @@
 
 #include "qemu/error-report.h"
 
+#ifndef PIM_ENABLE_CI_LOGGING
+#define PIM_ENABLE_CI_LOGGING 0
+#endif
+
 #define TYPE_PIM "pim"
 #define TYPE_PIM_RANK "pim-rank"
 
@@ -86,30 +90,52 @@ static int send_vci_message(int sock, vci_msg msg) {
         return -1;
     }
 
+#if PIM_ENABLE_CI_LOGGING
+    char buf[120];
+    vci_msg_to_string(msg, buf);
+
+    printf("[SEND %s] %s\n", addr.sun_path, buf);
+#endif
     return 0;
 }
 
 static vci_msg recv_vci_message(int sock, bool* out_blocked) {
-    struct sockaddr_un addr = {
-        .sun_family = AF_UNIX,
-        .sun_path = VCI_SOCKET_NAME
-    };
-
-    vci_msg msg;
+    struct sockaddr_un addr = { .sun_family = AF_UNIX, .sun_path = VCI_SOCKET_NAME };
     socklen_t addr_sz = sizeof(addr);
+    vci_msg res = { .type = VCI_SYS_ERR };
+    bool has_res = false;
+    bool blocked = false;
 
-    if (recvfrom(sock, &msg, sizeof(msg), 0, (void*) &addr, &addr_sz) != sizeof(msg)) {
-        if (errno == EWOULDBLOCK || errno == EAGAIN) {
-            *out_blocked = true;
-            return (vci_msg) { .type = VCI_SYS_ERR };
+    do {
+        vci_msg msg;
+        int err = recvfrom(sock, &msg, sizeof(msg), 0, (void*) &addr, &addr_sz);
+
+        if (err == sizeof(msg)) {
+            res = msg;
+            has_res = true;
         } else {
-            error_report("cannot receive vci message: %s\n", strerror(errno));
-            return (vci_msg) { .type = VCI_SYS_ERR };
-        }
-    }
+            if (errno == EWOULDBLOCK || errno == EAGAIN) {
+                blocked = true;
+            } else {
+                *out_blocked = false;
 
-    *out_blocked = false;
-    return msg;
+                error_report("cannot receive vci message: %s\n", strerror(errno));
+                return (vci_msg) { .type = VCI_SYS_ERR };
+            }
+        }
+    } while (!blocked);
+
+#if PIM_ENABLE_CI_LOGGING
+    if (has_res) {
+        char buf[120];
+        vci_msg_to_string(res, buf);
+
+        printf("[RECV %s] %s\n", addr.sun_path, buf);
+    }
+#endif
+
+    *out_blocked = !has_res;
+    return res;
 }
 
 /**
@@ -128,29 +154,21 @@ static uint64_t discover_active_ranks(void) {
     for (int i = 0; i < PIM_RANK_COUNT; ++i) {
         vci_msg msg = { .type = VCI_PRESENT, .rank_nr = i };
         send_vci_message(sock, msg);
-    }
 
-    uint64_t done = 0;
+        bool blocked;
 
-    while (done != ((1llu << PIM_RANK_COUNT) - 1)) {
-        for (int i = 0; i < PIM_RANK_COUNT; ++i) {
-            bool blocked;
-            vci_msg msg;
-
+        do {
+            blocked = true;
             msg = recv_vci_message(sock, &blocked);
+        } while (blocked);
 
-            if (!blocked && (msg.type == VCI_SYS_ERR || msg.type == VCI_MSG_ERR)) {
-                close(sock);
-                return UINT64_MAX;
-            }
+        if (msg.type == VCI_SYS_ERR || msg.type == VCI_MSG_ERR) {
+            close(sock);
+            return UINT64_MAX;
+        }
 
-            if (!blocked) {
-                done |= 1llu << msg.rank_nr;
-
-                if (msg.type == VCI_IS_PRESENT) {
-                    res |= 1llu << msg.rank_nr;
-                }
-            }
+        if (msg.type == VCI_IS_PRESENT) {
+            res |= 1llu << msg.rank_nr;
         }
     }
 
