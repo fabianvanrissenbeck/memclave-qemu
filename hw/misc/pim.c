@@ -30,7 +30,8 @@ struct PimRank {
     MemoryRegion rank;
     MemoryRegion virt_rank;
     MemoryRegion virt_ci;
-    MemoryRegion alias[512]; // there should be 1024 chunks, so 512 seperate aliases
+    MemoryRegion below_ci_alias;
+    MemoryRegion above_ci_alias;
 };
 
 struct Pim {
@@ -273,10 +274,14 @@ static void pim_rank_realize(DeviceState* dev, Error** errp) {
         return;
     }
 
-    for (int i = 0; i < 512; ++i) {
-        memory_region_init_alias(&rank->alias[i], OBJECT(dev), TYPE_PIM_RANK, &rank->rank, i * 0x40000, 0x20000);
-        memory_region_add_subregion(&rank->virt_rank, i * 0x40000, &rank->alias[i]);
-    }
+    // Adding regions as 0x20000 Byte chunks does not work, because qemu limits the region
+    // count to the page size. One rank has more chunks than 4096.
+
+    memory_region_init_alias(&rank->below_ci_alias, OBJECT(dev), TYPE_PIM_RANK, &rank->rank, 0, 0x20000);
+    memory_region_init_alias(&rank->above_ci_alias, OBJECT(dev), TYPE_PIM_RANK, &rank->rank, 0x40000, PIM_RANK_SIZE - 0x40000);
+
+    memory_region_add_subregion(&rank->virt_rank, 0, &rank->below_ci_alias);
+    memory_region_add_subregion(&rank->virt_rank, 0x40000, &rank->above_ci_alias);
 }
 
 static void pim_rank_unrealize(DeviceState* dev) {
