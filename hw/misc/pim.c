@@ -14,6 +14,10 @@
 #define PIM_ENABLE_CI_LOGGING 0
 #endif
 
+#ifndef PIM_ENABLE_RW_LOGGING
+#define PIM_ENABLE_RW_LOGGING 0
+#endif
+
 #define TYPE_PIM "pim"
 #define TYPE_PIM_RANK "pim-rank"
 
@@ -114,6 +118,15 @@ static vci_msg recv_vci_message(int sock, bool* out_blocked) {
         if (err == sizeof(msg)) {
             res = msg;
             has_res = true;
+
+#if PIM_ENABLE_CI_LOGGING
+            if (has_res) {
+                char buf[120];
+                vci_msg_to_string(res, buf);
+
+                printf("[RECV %s] %s\n", addr.sun_path, buf);
+            }
+#endif
         } else {
             if (errno == EWOULDBLOCK || errno == EAGAIN) {
                 blocked = true;
@@ -126,14 +139,7 @@ static vci_msg recv_vci_message(int sock, bool* out_blocked) {
         }
     } while (!blocked);
 
-#if PIM_ENABLE_CI_LOGGING
-    if (has_res) {
-        char buf[120];
-        vci_msg_to_string(res, buf);
 
-        printf("[RECV %s] %s\n", addr.sun_path, buf);
-    }
-#endif
 
     *out_blocked = !has_res;
     return res;
@@ -181,6 +187,9 @@ static uint64_t pim_rank_ci_read(void* rank_ptr, hwaddr addr, unsigned sz) {
     PimRank* rank = rank_ptr;
 
     if (addr != 0x0) {
+#if PIM_ENABLE_RW_LOGGING
+        printf("[READ %012lx] %016lx\n", addr, 0xDEADBEEFlu);
+#endif
         return 0xDEADBEEF;
     }
 
@@ -193,11 +202,19 @@ static uint64_t pim_rank_ci_read(void* rank_ptr, hwaddr addr, unsigned sz) {
         rank->vci_buf = vci_msg_to_qword(msg);
     }
 
+#if PIM_ENABLE_RW_LOGGING
+    printf("[READ %012lx] %016lx\n", addr, rank->vci_buf);
+#endif
+
     return rank->vci_buf;
 }
 
 static void pim_rank_ci_write(void* rank_ptr, hwaddr addr, uint64_t data, unsigned sz) {
     PimRank* rank = rank_ptr;
+
+#if PIM_ENABLE_RW_LOGGING
+        printf("[WRTE %012lx] %016lx\n", addr, data);
+#endif
 
     if (addr != 0x0) {
         return;
