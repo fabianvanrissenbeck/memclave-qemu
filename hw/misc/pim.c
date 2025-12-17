@@ -1,5 +1,5 @@
 #include "pim.h"
-#include "common/include/vci-msg.h"
+#include "common/include/common/vci-msg.h"
 
 #include <stdio.h>
 #include <unistd.h>
