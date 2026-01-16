@@ -45,4 +45,4 @@
 	url = https://gitlab.com/libvirt/libvirt-ci.git
 [submodule "common"]
 	path = common
-	url = git@gitlab.fachschaften.org:ba/common.git
+	url = git@github.com:fabianvanrissenbeck/memclave-common.git
